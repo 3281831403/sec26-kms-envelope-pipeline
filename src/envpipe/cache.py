@@ -1,24 +1,27 @@
-"""Bounded store for assembled result lists.
+"""Bounded store for assembled answer id tuples.
 
-The store is keyed by an opaque key the caller builds.  When the store is full
-one resident is dropped so a burst of distinct conditions cannot grow it
-without bound; picking the victim at random keeps admission unbiased when the
-popularity of conditions shifts, which is the common shape of a query load.
+The store is keyed by the whole condition (entity, state floor, since and
+limit), so two conditions that share an entity and a limit but differ in floor
+or epoch window can never alias.  When the resident count reaches the capacity a
+new key evicts the oldest resident (FIFO); capacity ``0`` keeps the store empty
+while every lookup still counts as a miss, which keeps answers correct at every
+requested retention size.
 
-Values are handed back exactly as they were stored.
+Values are immutable tuples of record ids; :mod:`envpipe.query` assembles fresh
+hit dictionaries on every read, so a caller mutating a returned list or its
+entries can never reach the store or a later answer.
 """
 
 from __future__ import annotations
 
-import random
-
 
 class Cache:
-    """A small key/value store with bounded resident count."""
+    """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
         self._data = {}
+        self._order = []
         self.hits = 0
         self.misses = 0
 
@@ -30,9 +33,13 @@ class Cache:
         return None
 
     def put(self, key, value):
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if self.capacity <= 0:
+            return
+        if key not in self._data:
+            if len(self._data) >= self.capacity:
+                oldest = self._order.pop(0)
+                self._data.pop(oldest, None)
+            self._order.append(key)
         self._data[key] = value
 
     def stats(self):
@@ -43,4 +50,4 @@ class Cache:
         }
 
     def keys(self):
-        return sorted(repr(key) for key in self._data)
+        return sorted(self._data, key=repr)

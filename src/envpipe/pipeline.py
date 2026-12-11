@@ -4,14 +4,16 @@
 against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
 run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+Two accounting ledgers are kept strictly separate: the meter the caller passes
+to ``build`` is charged by intake and indexing (the admission budget), while the
+state owns a fresh meter charged only by condition walks (the check budget).
+A malformed condition is refused before any stage runs, so it moves neither
+ledger, the cache nor any counter and leaves the summary and export unchanged.
 """
 
 from __future__ import annotations
 
-from . import LIMIT_MAX, Meter
+from . import Meter
 from . import cache as cache_mod
 from . import index as index_mod
 from . import ingest as ingest_mod
@@ -27,14 +29,14 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     index_obj = index_mod.build(records, meter=meter)
     return {
-        "capacity": capacity,
+        "capacity": int(capacity),
         "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -43,9 +45,15 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    if not isinstance(spec, dict):
-        return {"ok": True, "hits": []}
+    """Answer one condition.
+
+    Returns ``{"ok": True, "hits": [...]}`` for a valid condition or
+    ``{"ok": False, "reason": code, "hits": []}`` for a boundary condition.
+    Refusals have no side effects on counters, cache, meters or exports.
+    """
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(
         state["index"], state["cache"], spec, meter=state["meter"]
     )
